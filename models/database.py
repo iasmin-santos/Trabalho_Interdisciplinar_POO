@@ -1,10 +1,36 @@
 import sqlite3
-import bcrypt 
+from contextlib import closing
+
+STATUS_ITEM = ('Pendente', 'Ativo', 'Reivindicado', 'Entregue', 'Arquivado', 'Rejeitado')
+
+
+def _ddl_itens(nome):
+    """CREATE TABLE da tabela de itens (usado na criação e na migração)."""
+    return f'''
+        CREATE TABLE IF NOT EXISTS {nome}(
+            id_item INTEGER PRIMARY KEY AUTOINCREMENT,
+            titulo TEXT NOT NULL,
+            descricao TEXT,
+            data_registro TEXT DEFAULT (datetime('now', 'localtime')),
+            local TEXT NOT NULL,
+            tipo_item TEXT NOT NULL CHECK(tipo_item IN ('Perdido', 'Achado')),
+            status TEXT NOT NULL DEFAULT 'Pendente' CHECK(status IN {STATUS_ITEM}),
+            foto_path TEXT,
+            motivo_rejeicao TEXT,
+            retirado_por TEXT,
+            data_entrega TEXT,
+            id_categoria INTEGER,
+            id_usuario INTEGER,
+            FOREIGN KEY (id_categoria) REFERENCES categorias(id_categorias) ON DELETE SET NULL,
+            FOREIGN KEY (id_usuario) REFERENCES usuarios(id_usuarios) ON DELETE CASCADE)
+    '''
+
 
 class Database:
     def __init__(self, db_name="achados_e_perdidos.db"):
         self.db_name = db_name
         self.criar_tabelas()
+        self.migrar()
 
     def get_connection(self):
         return sqlite3.connect(self.db_name)
@@ -16,41 +42,28 @@ class Database:
         # Tabela Usuarios
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS usuarios(
-                id_usuarios INTEGER PRIMARY KEY AUTOINCREMENT, 
-                nome TEXT NOT NULL, 
-                email TEXT NOT NULL, 
-                senha TEXT NOT NULL, 
-                nascimento TEXT, 
-                tipo_usuario TEXT NOT NULL CHECK(tipo_usuario IN('aluno', 'funcionario')), 
-                ra TEXT, curso TEXT, 
-                periodo TEXT NOT NULL CHECK(periodo IN('Integral', 'Noturno')), 
-                semestre INTEGER, cargo TEXT)
+                id_usuarios INTEGER PRIMARY KEY AUTOINCREMENT,
+                nome TEXT NOT NULL,
+                email TEXT NOT NULL,
+                senha TEXT NOT NULL,
+                nascimento TEXT,
+                tipo_usuario TEXT NOT NULL CHECK(tipo_usuario IN('aluno', 'funcionario')),
+                ra TEXT, curso TEXT,
+                periodo TEXT NOT NULL CHECK(periodo IN('Integral', 'Noturno')),
+                semestre INTEGER, cargo TEXT,
+                foto_perfil TEXT)
         ''')
 
         # Tabela Categorias
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS categorias(
-                id_categorias INTEGER PRIMARY KEY AUTOINCREMENT, 
-                nome TEXT NOT NULL, 
+                id_categorias INTEGER PRIMARY KEY AUTOINCREMENT,
+                nome TEXT NOT NULL,
                 descricao TEXT)
         ''')
 
-        # Tabela Itens (Agora com a coluna foto_path oficializada)
-        cursor.execute(''' 
-            CREATE TABLE IF NOT EXISTS itens(
-                id_item INTEGER PRIMARY KEY AUTOINCREMENT, 
-                titulo TEXT NOT NULL, 
-                descricao TEXT, 
-                data_registro TEXT DEFAULT (datetime('now', 'localtime')), 
-                local TEXT NOT NULL, 
-                tipo_item TEXT NOT NULL CHECK(tipo_item IN ('Perdido', 'Achado')), 
-                status TEXT NOT NULL DEFAULT 'Ativo' CHECK(status IN ('Ativo', 'Reivindicado', 'Entregue', 'Arquivado')), 
-                foto_path TEXT,
-                id_categoria INTEGER, 
-                id_usuario INTEGER, 
-                FOREIGN KEY (id_categoria) REFERENCES categorias(id_categoria) ON DELETE SET NULL, 
-                FOREIGN KEY (id_usuario) REFERENCES usuarios(id_usuario) ON DELETE CASCADE)
-        ''')
+        # Tabela Itens
+        cursor.execute(_ddl_itens("itens"))
 
         # Tabela Solicitacoes
         cursor.execute(''' 
@@ -62,7 +75,7 @@ class Database:
                 id_usuario INTEGER NOT NULL, 
                 justificativa TEXT NOT NULL, 
                 FOREIGN KEY (id_item) REFERENCES itens(id_item) ON DELETE CASCADE, 
-                FOREIGN KEY (id_usuario) REFERENCES usuarios(id_usuario) ON DELETE CASCADE)
+                FOREIGN KEY (id_usuario) REFERENCES usuarios(id_usuarios) ON DELETE CASCADE)
         ''')
 
         # Tabela Entregas
@@ -74,59 +87,89 @@ class Database:
                 comprovante TEXT, 
                 id_usuario_que_entregou INTEGER NOT NULL, 
                 FOREIGN KEY (id_solicitacao) REFERENCES solicitacoes(id_solicitacao) ON DELETE CASCADE, 
-                FOREIGN KEY (id_usuario_que_entregou) REFERENCES usuarios(id_usuario))
+                FOREIGN KEY (id_usuario_que_entregou) REFERENCES usuarios(id_usuarios))
+        ''')
+
+        # Tabela Notificacoes (avisos para o usuário dentro do sistema)
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS notificacoes(
+                id_notificacao INTEGER PRIMARY KEY AUTOINCREMENT,
+                id_usuario INTEGER NOT NULL,
+                id_item INTEGER,
+                titulo TEXT NOT NULL,
+                mensagem TEXT NOT NULL,
+                data TEXT DEFAULT (datetime('now', 'localtime')),
+                lida INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY (id_usuario) REFERENCES usuarios(id_usuarios) ON DELETE CASCADE)
         ''')
 
         conn.commit()
         conn.close()
 
+    # ------------------------------------------------------------------
+    # Migrações: atualizam bancos criados por versões anteriores do sistema
+    # ------------------------------------------------------------------
+    def migrar(self):
+        conn = sqlite3.connect(self.db_name, isolation_level=None)  # transação manual
+        try:
+            cur = conn.cursor()
+            self._migrar_usuarios(cur)
+            self._migrar_itens(cur)
+            self._criar_indice_email(cur)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _colunas(cur, tabela):
+        return [linha[1] for linha in cur.execute(f"PRAGMA table_info({tabela})")]
+
+    def _migrar_usuarios(self, cur):
+        """Adiciona a coluna da foto de perfil em bancos antigos."""
+        if 'foto_perfil' not in self._colunas(cur, 'usuarios'):
+            cur.execute("ALTER TABLE usuarios ADD COLUMN foto_perfil TEXT")
+
+    def _migrar_itens(self, cur):
+        """Recria 'itens' se faltarem os status novos, o motivo de rejeição, o registro de quem retirou
+        ou as chaves corretas. Os dados existentes são copiados."""
+        linha = cur.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='itens'").fetchone()
+        if not linha:
+            return
+        sql = linha[0]
+        if ("'Pendente'" in sql and 'motivo_rejeicao' in sql and 'retirado_por' in sql
+                and 'usuarios(id_usuarios)' in sql):
+            return  # já está atualizada
+
+        cur.execute("PRAGMA foreign_keys=OFF")  # precisa ser fora de transação
+        try:
+            cur.execute("BEGIN")
+            cur.execute("DROP TABLE IF EXISTS itens_novo")
+            cur.execute(_ddl_itens("itens_novo"))
+            antigas = self._colunas(cur, 'itens')
+            comuns = [c for c in self._colunas(cur, 'itens_novo') if c in antigas]
+            lista = ", ".join(comuns)
+            cur.execute(f"INSERT INTO itens_novo ({lista}) SELECT {lista} FROM itens")
+            cur.execute("DROP TABLE itens")
+            cur.execute("ALTER TABLE itens_novo RENAME TO itens")
+            cur.execute("COMMIT")
+            print("[BANCO] Tabela 'itens' atualizada para o fluxo de validação.")
+        except sqlite3.Error as erro:
+            cur.execute("ROLLBACK")
+            print(f"[BANCO] Falha ao atualizar a tabela 'itens': {erro}")
+
+    def _criar_indice_email(self, cur):
+        """Garante e-mail único (o índice não altera os dados existentes)."""
+        try:
+            cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_usuarios_email ON usuarios(email)")
+        except sqlite3.IntegrityError:
+            print("[BANCO] Existem e-mails duplicados em 'usuarios'; o índice único não foi criado.")
+
     def buscar_itens_por_filtro(self, termo):
         """Retorna do banco os itens cujos títulos ou descrições correspondam ao filtro."""
-        conn = self.get_connection()
-        cursor = conn.cursor()
-        
         query = """
             SELECT id_item, titulo, descricao, tipo_item, foto_path
             FROM itens 
             WHERE titulo LIKE ? OR descricao LIKE ?
         """
-        cursor.execute(query, (f'%{termo}%', f'%{termo}%'))
-        linhas = cursor.fetchall()
-        conn.close()
-        return linhas
-
-    def verificar_login_admin(self, email, senha_teste):
-        """Busca o funcionário pelo e-mail, valida se é admin e confere a senha criptografada via Bcrypt."""
-        if not email or not senha_teste:
-            return False 
-
-        query = "SELECT senha, tipo_usuario FROM usuarios WHERE email = ?"
-
-        try: 
-            conn = self.get_connection()
-            cursor = conn.cursor()
-            cursor.execute(query, (email,))
-            resultado = cursor.fetchone()
-            conn.close()
-
-            if resultado is None:
-                return False
-
-            senha_hash_banco, tipo_usuario = resultado
-
-            if tipo_usuario != 'funcionario':
-                return False
-
-            senha_teste_bytes = senha_teste.encode('utf-8')
-            senha_hash_bytes = senha_hash_banco.encode('utf-8')
-
-            # Proteção contra senhas antigas que não são hashes do bcrypt
-            try:
-                return bcrypt.checkpw(senha_teste_bytes, senha_hash_bytes)
-            except ValueError:
-                # Caso a senha no banco esteja em texto plano (legado)
-                return senha_hash_banco == senha_teste
-        
-        except sqlite3.Error as e: 
-            print(f"Erro crítico durante rotina de login administrativo: {e}")
-            return False
+        with closing(self.get_connection()) as conn:
+            return conn.execute(query, (f'%{termo}%', f'%{termo}%')).fetchall()
